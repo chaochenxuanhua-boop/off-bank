@@ -1,11 +1,22 @@
 import { ChangeEvent, useRef, useState } from 'react';
 import { AppData, SETUP_CHECKLIST_GROUPS, Settings } from '../types';
-import { getMondayDateKey } from '../lib/date';
+import { formatDateTimeLocal, getMondayDateKey } from '../lib/date';
+import {
+  isValidEndpointUrl,
+  loadSyncConfig,
+  NotionSyncStatus,
+  saveSyncConfig,
+} from '../lib/notionSync';
 import { exportAppDataJson, validateAppData } from '../lib/storage';
 
 interface SettingsViewProps {
   data: AppData;
   todayKey: string;
+  syncStatus: NotionSyncStatus;
+  syncQueueCount: number;
+  isSyncing: boolean;
+  onManualSync: () => Promise<void>;
+  onSubTabChange: () => void;
   onUpdateSettings: (nextSettings: Settings) => void;
   onToggleChecklist: (itemId: string) => void;
   onImportData: (nextData: AppData) => void;
@@ -24,6 +35,11 @@ function hourStrToMin(value: string, fallbackMin: number): number {
 export function SettingsView({
   data,
   todayKey,
+  syncStatus,
+  syncQueueCount,
+  isSyncing,
+  onManualSync,
+  onSubTabChange,
   onUpdateSettings,
   onToggleChecklist,
   onImportData,
@@ -48,6 +64,33 @@ export function SettingsView({
   const [pasteJson, setPasteJson] = useState('');
   const [pendingImport, setPendingImport] = useState<AppData | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Notion 同期設定（localStorage 専用キーのみ）
+  const [initialSyncCfg] = useState(() => loadSyncConfig());
+  const [syncEndpointUrl, setSyncEndpointUrl] = useState(initialSyncCfg.endpointUrl);
+  const [syncSecret, setSyncSecret] = useState(initialSyncCfg.secret);
+  const [syncConfigMessage, setSyncConfigMessage] = useState('');
+  const [syncConfigError, setSyncConfigError] = useState('');
+
+  const switchSection = (next: 'setup' | 'settings') => {
+    setSection(next);
+    onSubTabChange();
+  };
+
+  const handleSaveSyncConfig = () => {
+    const trimmedUrl = syncEndpointUrl.trim();
+    if (trimmedUrl.length > 0 && !isValidEndpointUrl(trimmedUrl)) {
+      setSyncConfigError('エンドポイントURLは https:// で始まる正しいURLを入力してください。');
+      setSyncConfigMessage('');
+      return;
+    }
+    saveSyncConfig({ endpointUrl: trimmedUrl, secret: syncSecret });
+    setSyncEndpointUrl(trimmedUrl);
+    setSyncConfigError('');
+    setSyncConfigMessage(
+      trimmedUrl.length === 0 ? '同期設定をクリアしました。' : '同期設定をこの端末に保存しました。',
+    );
+  };
 
   const handleSaveSettings = () => {
     const stepNum = Number(ladderStepMin);
@@ -150,7 +193,7 @@ export function SettingsView({
           role="tab"
           aria-selected={section === 'setup'}
           className={`segment__btn ${section === 'setup' ? 'segment__btn--active' : ''}`}
-          onClick={() => setSection('setup')}
+          onClick={() => switchSection('setup')}
         >
           セットアップ手順
         </button>
@@ -159,7 +202,7 @@ export function SettingsView({
           role="tab"
           aria-selected={section === 'settings'}
           className={`segment__btn ${section === 'settings' ? 'segment__btn--active' : ''}`}
-          onClick={() => setSection('settings')}
+          onClick={() => switchSection('settings')}
         >
           目標・データ設定
         </button>
@@ -224,6 +267,100 @@ export function SettingsView({
 
       {section === 'settings' && (
         <div>
+          {/* Notion 自動同期セクション */}
+          <section className="card">
+            <p className="section-label">Notion同期</p>
+            <p className="focus-note" style={{ marginBottom: 12 }}>
+              Cloudflare Worker 経由で「OFF BANK記録」へ1日1行で自動同期します。入力値はこの端末にのみ保存され、JSON書き出しには含まれません。
+            </p>
+
+            <div className="field">
+              <label className="field__label" htmlFor="notion-sync-url">
+                エンドポイントURL（https://〜）
+              </label>
+              <input
+                id="notion-sync-url"
+                type="url"
+                inputMode="url"
+                autoComplete="off"
+                placeholder="https://example.workers.dev"
+                className="input"
+                value={syncEndpointUrl}
+                onChange={(e) => {
+                  setSyncEndpointUrl(e.target.value);
+                  setSyncConfigError('');
+                }}
+              />
+            </div>
+
+            <div className="field">
+              <label className="field__label" htmlFor="notion-sync-secret">
+                合言葉
+              </label>
+              <input
+                id="notion-sync-secret"
+                type="password"
+                autoComplete="off"
+                placeholder="合言葉を入力"
+                className="input"
+                value={syncSecret}
+                onChange={(e) => setSyncSecret(e.target.value)}
+              />
+            </div>
+
+            {syncConfigError && (
+              <div
+                className="status-note"
+                role="alert"
+                style={{
+                  marginTop: 10,
+                  borderColor: 'rgba(235, 130, 120, 0.4)',
+                  background: 'rgba(235, 130, 120, 0.08)',
+                }}
+              >
+                {syncConfigError}
+              </div>
+            )}
+
+            {syncConfigMessage && (
+              <p className="focus-note" style={{ marginTop: 8 }}>
+                {syncConfigMessage}
+              </p>
+            )}
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 12 }}>
+              <button type="button" className="btn-secondary" onClick={handleSaveSyncConfig}>
+                同期設定を保存
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={isSyncing}
+                onClick={() => void onManualSync()}
+              >
+                {isSyncing ? '同期中...' : '今すぐ手動同期'}
+              </button>
+            </div>
+
+            <div className="status-note tabular" style={{ marginTop: 12 }}>
+              <div>
+                最終同期：
+                {syncStatus.lastSyncedAt !== null
+                  ? formatDateTimeLocal(syncStatus.lastSyncedAt)
+                  : '未実行'}
+              </div>
+              <div style={{ marginTop: 3 }}>
+                状態：
+                {syncStatus.ok === null
+                  ? '—'
+                  : syncStatus.ok
+                    ? `成功（${syncStatus.message || '完了'}）`
+                    : `未送信（${syncStatus.message || '通信エラー'}）`}
+              </div>
+              <div style={{ marginTop: 3 }}>送信待ちキュー：{syncQueueCount}件</div>
+            </div>
+          </section>
+
           <section className="card">
             <p className="section-label">基準値と階段目標</p>
 

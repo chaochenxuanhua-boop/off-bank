@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { BottomNav } from './components/BottomNav';
 import { DailyScoreView } from './components/DailyScoreView';
 import { FocusCompleteView } from './components/FocusCompleteView';
@@ -13,7 +13,13 @@ import { RecordsView } from './components/RecordsView';
 import { SettingsView } from './components/SettingsView';
 import { TodayView } from './components/TodayView';
 import { finishSessionAt, reconcileRunningSessions } from './lib/calculations';
-import { toLocalDateKey } from './lib/date';
+import { addDaysToDateKey, toLocalDateKey } from './lib/date';
+import {
+  getSyncQueueCount,
+  loadSyncStatus,
+  NotionSyncStatus,
+  syncDatesToNotion,
+} from './lib/notionSync';
 import { generateId, loadAppData, saveAppData } from './lib/storage';
 import {
   AppData,
@@ -35,21 +41,28 @@ type ActiveOverlay =
   | { type: 'play-running' }
   | { type: 'play-complete'; slot: PlaySlot };
 
-function buildInitialState(): { data: AppData; overlay: ActiveOverlay } {
+function buildInitialState(): {
+  data: AppData;
+  overlay: ActiveOverlay;
+  autoCompletedDate: string | null;
+} {
   const loaded = loadAppData();
   const now = Date.now();
   const { sessions, autoCompleted } = reconcileRunningSessions(loaded.sessions, now);
   if (autoCompleted) {
     const next = { ...loaded, sessions };
     saveAppData(next);
-    return { data: next, overlay: { type: 'focus-complete', session: autoCompleted } };
+    return {
+      data: next,
+      overlay: { type: 'focus-complete', session: autoCompleted },
+      autoCompletedDate: toLocalDateKey(autoCompleted.startedAt),
+    };
   }
-  // 遊ぶ枠が予定超過した状態で戻ってきた場合は、実行中画面をすぐ開いて超過を表示
   const activePlay = loaded.playSlots.find((p) => p.endedAt === null);
   if (activePlay && now >= activePlay.startedAt + activePlay.declaredMin * 60_000) {
-    return { data: loaded, overlay: { type: 'play-running' } };
+    return { data: loaded, overlay: { type: 'play-running' }, autoCompletedDate: null };
   }
-  return { data: loaded, overlay: { type: 'none' } };
+  return { data: loaded, overlay: { type: 'none' }, autoCompletedDate: null };
 }
 
 export default function App() {
@@ -59,26 +72,79 @@ export default function App() {
   const [overlay, setOverlay] = useState<ActiveOverlay>(initial.overlay);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  const persist = useCallback((updater: (prev: AppData) => AppData) => {
-    setData((prev) => {
-      const next = updater(prev);
-      saveAppData(next);
-      return next;
-    });
+  const [syncStatus, setSyncStatus] = useState<NotionSyncStatus>(() => loadSyncStatus());
+  const [syncQueueCount, setSyncQueueCount] = useState<number>(() => getSyncQueueCount());
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+
+  const mainRef = useRef<HTMLElement | null>(null);
+  const dataRef = useRef<AppData>(data);
+  dataRef.current = data;
+
+  const scrollToTop = useCallback(() => {
+    if (mainRef.current) {
+      mainRef.current.scrollTop = 0;
+    }
+    if (typeof window !== 'undefined') {
+      window.scrollTo(0, 0);
+    }
+    if (typeof document !== 'undefined') {
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
+    }
+  }, []);
+
+  // メインタブ・画面切替時に必ず最上部へ戻す
+  useEffect(() => {
+    scrollToTop();
+  }, [tab, overlay.type, scrollToTop]);
+
+  const triggerSync = useCallback(async (dates: string[], snapshot?: AppData) => {
+    setIsSyncing(true);
+    try {
+      const targetData = snapshot ?? dataRef.current;
+      const result = await syncDatesToNotion(dates, targetData);
+      setSyncStatus(result.status);
+      setSyncQueueCount(result.queueCount);
+    } finally {
+      setIsSyncing(false);
+    }
+  }, []);
+
+  const persist = useCallback((updater: (prev: AppData) => AppData): AppData => {
+    const next = updater(dataRef.current);
+    dataRef.current = next;
+    saveAppData(next);
+    setData(next);
+    return next;
   }, []);
 
   const syncClock = useCallback(() => {
     const now = Date.now();
     setNowMs(now);
-    setData((prev) => {
-      const { sessions, autoCompleted } = reconcileRunningSessions(prev.sessions, now);
-      if (!autoCompleted) return prev;
-      const next = { ...prev, sessions };
-      saveAppData(next);
-      setOverlay({ type: 'focus-complete', session: autoCompleted });
-      return next;
-    });
-  }, []);
+    const current = dataRef.current;
+    const { sessions, autoCompleted } = reconcileRunningSessions(current.sessions, now);
+    if (!autoCompleted) return;
+    const next = { ...current, sessions };
+    dataRef.current = next;
+    saveAppData(next);
+    setData(next);
+    setOverlay({ type: 'focus-complete', session: autoCompleted });
+    void triggerSync([toLocalDateKey(autoCompleted.startedAt)], next);
+  }, [triggerSync]);
+
+  // 初回起動時の自動完了同期・キュー再送、および online 復帰時の再送
+  useEffect(() => {
+    const initialDates = initial.autoCompletedDate ? [initial.autoCompletedDate] : [];
+    void triggerSync(initialDates, dataRef.current);
+
+    const onOnline = () => {
+      void triggerSync([], dataRef.current);
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+    };
+  }, [initial.autoCompletedDate, triggerSync]);
 
   useEffect(() => {
     const timer = window.setInterval(syncClock, 1000);
@@ -128,17 +194,18 @@ export default function App() {
     if (!runningSession) return;
     const now = Date.now();
     const finished = finishSessionAt(runningSession, now);
-    persist((prev) => ({
+    const next = persist((prev) => ({
       ...prev,
       sessions: prev.sessions.map((s) => (s.id === runningSession.id ? finished : s)),
     }));
     setNowMs(now);
     setOverlay({ type: 'focus-complete', session: finished });
+    void triggerSync([toLocalDateKey(finished.startedAt)], next);
   };
 
   // --- 日次スコア ---
   const handleSaveDailyScore = (dateKey: string, actualMin: number) => {
-    persist((prev) => ({
+    const next = persist((prev) => ({
       ...prev,
       dailyScores: {
         ...prev.dailyScores,
@@ -146,10 +213,11 @@ export default function App() {
       },
     }));
     setOverlay({ type: 'none' });
+    void triggerSync([dateKey], next);
   };
 
   const handleDeleteDailyScore = (dateKey: string) => {
-    persist((prev) => {
+    const next = persist((prev) => {
       const nextScores = { ...prev.dailyScores };
       delete nextScores[dateKey];
       return {
@@ -158,6 +226,7 @@ export default function App() {
       };
     });
     setOverlay({ type: 'none' });
+    void triggerSync([dateKey], next);
   };
 
   // --- 遊ぶ枠 ---
@@ -188,13 +257,26 @@ export default function App() {
       ...runningPlaySlot,
       endedAt: Math.max(runningPlaySlot.startedAt, now),
     };
-    persist((prev) => ({
+    const next = persist((prev) => ({
       ...prev,
       playSlots: prev.playSlots.map((p) => (p.id === runningPlaySlot.id ? finished : p)),
     }));
     setNowMs(now);
     setOverlay({ type: 'play-complete', slot: finished });
+    void triggerSync([toLocalDateKey(finished.startedAt)], next);
   };
+
+  // --- 手動同期（直近の記録＋キュー残件をすべて送信） ---
+  const handleManualSync = useCallback(async () => {
+    const current = dataRef.current;
+    const today = toLocalDateKey(Date.now());
+    const yesterday = addDaysToDateKey(today, -1);
+    const dates = [today];
+    if (typeof current.dailyScores[yesterday] === 'number') {
+      dates.push(yesterday);
+    }
+    await triggerSync(dates, current);
+  }, [triggerSync]);
 
   // --- 記録編集・削除 ---
   const handleSaveWeeklyBreakdown = (weekMondayKey: string, breakdown: WeeklyBreakdown) => {
@@ -208,24 +290,33 @@ export default function App() {
   };
 
   const handleUpdateSession = (updated: FocusSession) => {
-    persist((prev) => ({
+    const next = persist((prev) => ({
       ...prev,
       sessions: prev.sessions.map((s) => (s.id === updated.id ? updated : s)),
     }));
+    void triggerSync([toLocalDateKey(updated.startedAt)], next);
   };
 
   const handleDeleteSession = (sessionId: string) => {
-    persist((prev) => ({
+    const target = dataRef.current.sessions.find((s) => s.id === sessionId);
+    const next = persist((prev) => ({
       ...prev,
       sessions: prev.sessions.filter((s) => s.id !== sessionId),
     }));
+    if (target) {
+      void triggerSync([toLocalDateKey(target.startedAt)], next);
+    }
   };
 
   const handleDeletePlaySlot = (slotId: string) => {
-    persist((prev) => ({
+    const target = dataRef.current.playSlots.find((p) => p.id === slotId);
+    const next = persist((prev) => ({
       ...prev,
       playSlots: prev.playSlots.filter((p) => p.id !== slotId),
     }));
+    if (target) {
+      void triggerSync([toLocalDateKey(target.startedAt)], next);
+    }
   };
 
   // --- 設定・チェックリスト・インポート ---
@@ -253,6 +344,7 @@ export default function App() {
     const now = Date.now();
     const { sessions } = reconcileRunningSessions(nextData.sessions, now);
     const reconciled = sessions === nextData.sessions ? nextData : { ...nextData, sessions };
+    dataRef.current = reconciled;
     saveAppData(reconciled);
     setData(reconciled);
   };
@@ -263,6 +355,7 @@ export default function App() {
   return (
     <div className="app-shell">
       <main
+        ref={mainRef}
         className={`app-main ${isScrollableMain ? 'app-main--scroll' : 'app-main--fixed'}`}
       >
         {overlay.type === 'focus-setup' && (
@@ -358,6 +451,11 @@ export default function App() {
           <SettingsView
             data={data}
             todayKey={todayKey}
+            syncStatus={syncStatus}
+            syncQueueCount={syncQueueCount}
+            isSyncing={isSyncing}
+            onManualSync={handleManualSync}
+            onSubTabChange={scrollToTop}
             onUpdateSettings={handleUpdateSettings}
             onToggleChecklist={handleToggleChecklist}
             onImportData={handleImportData}

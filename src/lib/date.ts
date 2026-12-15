@@ -60,6 +60,10 @@ export function formatTimeShort(ms: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
+export function formatDateTimeLocal(ms: number): string {
+  return `${toLocalDateKey(ms)} ${formatTimeShort(ms)}`;
+}
+
 export function formatShortDate(dateKey: string): string {
   const [, m, d] = dateKey.split('-').map(Number);
   return `${m}/${d}`;

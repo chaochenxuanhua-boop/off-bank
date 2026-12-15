@@ -1,0 +1,8 @@
+name = "off-bank-notion-sync"
+main = "src/index.js"
+compatibility_date = "2026-03-11"
+
+# シークレットはこのファイルに書かず、以下のコマンドで登録してください:
+#   npx wrangler secret put NOTION_TOKEN
+#   npx wrangler secret put OFFBANK_SECRET
+#   npx wrangler secret put NOTION_DB_ID
