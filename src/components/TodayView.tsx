@@ -214,11 +214,13 @@ export function TodayView({
           </div>
 
           <div className="metric-box">
-            <div className="metric-box__label">今週の目標 ／ 昨日</div>
-            <div className="metric-box__value tabular" style={{ fontSize: 19 }}>
-              {formatHoursDecimal(thisWeekTargetMin)}
-              <span style={{ color: 'var(--text-subtle)', margin: '0 4px', fontWeight: 400 }}>／</span>
-              {hasYesterdayScore ? formatHoursDecimal(yesterdayActualMin) : '未入力'}
+            <div className="metric-box__label">目標と昨日の実績</div>
+            <div
+              className="metric-box__value tabular"
+              style={{ fontSize: 14, lineHeight: 1.45, fontWeight: 600 }}
+            >
+              今週の目標{formatHoursDecimal(thisWeekTargetMin)}／
+              {hasYesterdayScore ? `昨日${formatHoursDecimal(yesterdayActualMin)}` : '昨日未入力'}
             </div>
             <div className="metric-box__sub tabular">
               基準 {formatHoursDecimal(data.settings.baselineMin)}

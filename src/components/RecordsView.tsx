@@ -281,6 +281,10 @@ export function RecordsView({
           />
         </div>
 
+        <p className="field__label" style={{ margin: '0 0 8px', color: 'var(--text-secondary)' }}>
+          今週の合計を入力（時間）
+        </p>
+
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
           <div className="field">
             <label className="field__label" htmlFor="wb-game">
